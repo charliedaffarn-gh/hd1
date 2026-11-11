@@ -36,9 +36,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    // Force server-side — never trust the Routine's payload to set this.
-    const items = parsed.data.items.map((item) => ({ ...item, source: "hitchin" as const }));
-    const stored = await storeHitchinEvents(items);
+    const stored = await storeHitchinEvents(parsed.data.items);
     return NextResponse.json({ ok: true, computedAt: stored.computedAt, count: stored.items.length });
   } catch (err) {
     console.error("Hitchin events import failed:", err);

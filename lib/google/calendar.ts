@@ -21,10 +21,8 @@ async function getAuthorizedClient() {
   return client;
 }
 
-// Today through +7 days — shared with the Hitchin events cache filter so a
-// stale monthly-refreshed entry never shows up outside the same window the
-// live family calendar is displaying.
-export function getDisplayWindow(): { start: Date; end: Date } {
+// Today through +7 days.
+function getDisplayWindow(): { start: Date; end: Date } {
   const start = new Date();
   start.setHours(0, 0, 0, 0);
   const end = new Date(start);

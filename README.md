@@ -14,8 +14,8 @@ attention, and a shared family to-do list, built for a wall-mounted tablet.
 - [x] Nightly Claude-based email triage (replaces Gmail's native "Important"
       label with an LLM-curated "needs attention" list + one-line reason)
 - [x] Real to-do list (Google Tasks-backed, dedicated "Family" list)
-- [x] Local "What's On in Hitchin" events on the Calendar panel (monthly
-      import, no API key)
+- [x] Local "What's On in Hitchin" weekend events, shown via a header
+      popup (monthly import, no API key)
 - [x] Weekly family day-trip suggestions, shown via a header popup
 - [ ] Kitchen-tablet polish (kiosk mode, resilience, final setup docs)
 
@@ -29,22 +29,24 @@ page, "Connect another Gmail inbox" links additional personal inboxes
 (Gmail-only access) into the same collated Email panel.
 
 The Calendar panel shows the connected Google Calendar(s)
-(`GOOGLE_CALENDAR_IDS`) for the next 7 days, plus a second source: local
-**What's On in Hitchin** events happening that weekend, shown in a
-different colour from the family's own events so the two are easy to tell
-apart at a glance. Only Saturday/Sunday events are shown — most weekday
-listings (markets, toddler groups, midweek talks) aren't relevant to the
-family, so they're filtered out. That listing barely changes week to week,
-so it's refreshed monthly rather than live — a Claude Code Routine reads
-the public listings once a month and posts the result to `POST
+(`GOOGLE_CALENDAR_IDS`) for the next 7 days.
+
+The **What's On** button in the header pops up local weekend events in
+Hitchin — only Saturday/Sunday listings, since most weekday ones (markets,
+toddler groups, midweek talks) aren't relevant to the family. It used to be
+merged into the Calendar panel itself, color-coded to tell it apart from
+the family's own events, but that still drew the eye more than intended —
+a separate popup, shown only when asked for, solves that more directly
+than any amount of color-tuning could. That listing barely changes week to
+week, so it's refreshed monthly rather than live — a Claude Code Routine
+reads the public listings once a month and posts the result to `POST
 /api/cron/hitchin-events`, reusing the same `DIGEST_IMPORT_SECRET` bearer
 secret as the email Routine (no separate API key or new env var needed).
-If that Routine hasn't run yet, or its cache is empty, the Calendar panel
-just shows the family's own events as normal — a missing or stale Hitchin
-cache never blanks the panel.
+If that Routine hasn't run yet, or there's nothing upcoming, the popup
+just says so.
 
-The **Weekend Ideas** button in the header (next to the app shortcuts) pops
-up 3 family day-trip suggestions — why each fits, approximate travel time,
+The **Weekend Ideas** button next to it (then the app shortcuts after that)
+pops up 3 family day-trip suggestions — why each fits, approximate travel time,
 anything that needs booking, and a wet-weather fallback. Originally a
 ChatGPT scheduled task the user ran by hand; migrated to the same
 Routine-import pattern as the other two features above, on a weekly

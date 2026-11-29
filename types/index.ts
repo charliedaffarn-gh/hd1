@@ -48,3 +48,13 @@ export interface DailyForecast {
   highC: number;
   lowC: number;
 }
+
+// One part of today's "heads up" outlook. weatherCode is the worst (most
+// severe) condition seen across that window's hours, not an average or
+// the most common one — so a passing afternoon shower still shows up as
+// "Rain" even if most of the afternoon is otherwise clear.
+export interface TodayOutlookPart {
+  label: "Morning" | "Afternoon" | "Evening";
+  weatherCode: number;
+  tempC: number;
+}

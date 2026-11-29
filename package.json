@@ -9,16 +9,12 @@
     "lint": "eslint",
     "db:init": "node scripts/init-db.mjs"
   },
-  "overrides": {
-    "postcss": "^8.5.18",
-    "sharp": "^0.35.0"
-  },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.112.3",
     "@neondatabase/serverless": "^1.1.0",
-    "googleapis": "^173.0.0",
+    "googleapis": "^180.0.0",
     "jose": "^6.2.3",
-    "next": "16.2.12",
+    "next": "16.4.6",
     "react": "19.2.4",
     "react-dom": "19.2.4",
     "swr": "^2.4.2",
@@ -29,7 +25,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.2.12",
+    "eslint-config-next": "16.4.6",
     "typescript": "^5"
   }
 }

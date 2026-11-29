@@ -38,3 +38,13 @@ export interface DayTripIdea {
   booking: string;
   wetWeatherFallback: string;
 }
+
+// One day of a 5-day forecast. weatherCode is the raw WMO code from
+// Open-Meteo — mapped to an icon/label by lib/weather.ts's
+// describeWeatherCode().
+export interface DailyForecast {
+  date: string; // YYYY-MM-DD
+  weatherCode: number;
+  highC: number;
+  lowC: number;
+}

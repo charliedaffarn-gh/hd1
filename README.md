@@ -17,6 +17,7 @@ attention, and a shared family to-do list, built for a wall-mounted tablet.
 - [x] Local "What's On in Hitchin" weekend events, shown via a header
       popup (monthly import, no API key)
 - [x] Weekly family day-trip suggestions, shown via a header popup
+- [x] 5-day Hitchin weather forecast in the header (no API key)
 - [ ] Kitchen-tablet polish (kiosk mode, resilience, final setup docs)
 
 The full manual setup checklist (Google Cloud Console, Vercel, Neon) will
@@ -54,6 +55,17 @@ schedule, reusing `DIGEST_IMPORT_SECRET` again (still no new env var). It's
 a popup rather than a fourth panel since the three main panels already fill
 the tablet screen. Only fetched when the button is tapped, not polled in
 the background, since it only changes once a week.
+
+Between the clock and those two buttons, a 5-day Hitchin forecast
+(day/icon/high°/low°) pulls from [Open-Meteo](https://open-meteo.com/) —
+free, no API key or account needed, unlike every other external source
+this app talks to. Unlike the Hitchin events and day-trip ideas above, it's
+a live fetch on every poll (`GET /api/weather`, refreshed every 30
+minutes) rather than a cached Routine import: Open-Meteo already returns
+clean structured JSON, so there's no HTML page needing an LLM to make
+sense of it. The Hitchin coordinates are hardcoded (`lib/weather.ts`) —
+this app has always been single-location, same as the other Hitchin
+features.
 
 The Family To-Do panel reads and writes a dedicated Google Tasks list (name
 set by `GOOGLE_TASKLIST_NAME`, default "Family") on the primary account,

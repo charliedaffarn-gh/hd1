@@ -22,6 +22,16 @@ export function formatDayLabel(iso: string): string {
   });
 }
 
+// A tighter version of formatDayLabel for narrow columns (e.g. a 5-day
+// forecast strip) — short weekday instead of "Weekday, Month Day".
+export function formatShortDayLabel(iso: string): string {
+  const diffDays = diffDaysFromToday(iso);
+
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Tomorrow";
+  return new Date(iso).toLocaleDateString(undefined, { weekday: "short" });
+}
+
 export type TaskDueStatus = "overdue" | "today" | "upcoming";
 
 export function getTaskDueStatus(due: string): TaskDueStatus {

@@ -101,11 +101,23 @@ and everything **unread that a Gmail filter moved out of the inbox**. The
 second matters: some family accounts file nearly all their mail out of the
 inbox (one had 166 of 171 recent messages outside it), so an inbox-only
 triage was blind to them — which is how an eBay "dispatch by" notice was
-missed. Filtered mail is only kept if it isn't promotional, or if reading it
-turned up a date, deadline, payment or attachment. The pool is not "the
+missed. Filtered mailing-list mail (newsletters the family chose not to see)
+is only looked at if its subject or preview already mentions a date or
+deadline — an eBay seller notice's preview is literally "post it by 04 Dec,
+2026" — and is dropped again if reading it finds nothing. The pool is not "the
 newest N": one inbox receives ~60 messages a day, so a fixed cap used to push
 a mid-morning school email out of reach before the next run. Mail that has
 been read *and* archived is treated as handled.
+
+Gmail gives each mailbox 6,000 quota units a minute (about 1,200 message
+fetches), and a run has to fit inside that and inside the function's
+60-second limit. So each mailbox is paced, fetched in priority order
+(non-promotional mail first; Gmail's promotional tab last, as a
+sender-and-subject safety net), and Gmail's promotional tabs are excluded
+from the filtered-mail stream by the search itself rather than fetched and
+thrown away. The feed's `stats` say whether a run saw everything:
+`gmailFailures` or `quotaPauses` above zero mean Gmail pushed back, and
+`cappedAccounts` lists mailboxes with more mail than the per-stream caps.
 
 It doesn't judge from the subject and Gmail's 200-character snippet alone,
 because the deadline is rarely there. For anything not filed under Gmail's

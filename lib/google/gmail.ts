@@ -7,6 +7,7 @@ import {
 } from "@/lib/attachment-text";
 import {
   cleanSnippet,
+  extractKeySentences,
   pickBodyText,
   summariseAttachmentText,
   summariseBody,
@@ -50,8 +51,10 @@ const READ_CONCURRENCY = 4;
 // No new Gmail call starts after TOTAL_BUDGET_MS, and no new full read after
 // READ_BUDGET_MS, so a slow or throttled run still returns (partial, and
 // flagged in the stats) inside the function's 60-second limit.
-const TOTAL_BUDGET_MS = 50_000;
-const READ_BUDGET_MS = 40_000;
+const TOTAL_BUDGET_MS = 42_000;
+const READ_BUDGET_MS = 34_000;
+// A mailbox that hangs outright must not take the whole run down with it.
+const ACCOUNT_TIMEOUT_MS = 46_000;
 const MAX_ATTACHMENTS_READ_PER_RUN = 15;
 const MAX_ATTACHMENTS_READ_PER_MESSAGE = 2;
 const MAX_ATTACHMENTS_LISTED_PER_MESSAGE = 5;
@@ -253,6 +256,8 @@ interface PoolEntry {
   // Worth fetching the whole message (body + attachments) rather than just
   // its metadata.
   readInFull: boolean;
+  // A full read has been tried (successful or not).
+  attempted: boolean;
 }
 
 type Described =
@@ -285,7 +290,23 @@ function describeMessage(
 
   const bulk = !priority && (bulkCategory || Boolean(getHeader(message, "List-Unsubscribe")));
 
-  const base = toBaseMessage(accountEmail, message, bulk ? BULK_SNIPPET_MAX : SNIPPET_MAX);
+  // Mailing-list mail that a filter moved out of the inbox is overwhelmingly
+  // newsletters the family chose not to see — and reading each one in full
+  // just to find that out would burn the Gmail quota. It is worth a look only
+  // if what we already have (subject + snippet) mentions a date or a deadline:
+  // an eBay seller notice's preview reads "Use the prepaid label to post it by
+  // 04 Dec, 2026", a newsletter's does not.
+  const filteredMailingList = !inInbox && bulk;
+  if (filteredMailingList) {
+    const preview = `${getHeader(message, "Subject")}. ${cleanSnippet(message.snippet ?? "", 300)}`;
+    if (extractKeySentences(preview, { max: 1 }).length === 0) return { kind: "filtered-promotion" };
+  }
+
+  const base = toBaseMessage(
+    accountEmail,
+    message,
+    bulk && !filteredMailingList ? BULK_SNIPPET_MAX : SNIPPET_MAX,
+  );
   if (matchesBlockRule(from, base.subject, base.snippet)) return { kind: "blocked" };
 
   // "Unread" is deliberately not a label here: it is true of ~95% of the mail
@@ -308,6 +329,7 @@ function describeMessage(
       inInbox,
       priority,
       readInFull: priority || !bulkCategory,
+      attempted: false,
     },
   };
 }
@@ -420,6 +442,8 @@ async function readCandidateInFull(
 interface StreamSpec {
   query: string;
   max: number;
+  // Fetched after everything else, with whatever time is left.
+  deferred?: boolean;
 }
 
 const NOT_PROMOTIONAL = "-category:promotions -category:social -category:forums";
@@ -454,7 +478,7 @@ function buildTriageStreams(windowDays: number, extraQuery?: string): StreamSpec
       max: 50,
     });
   }
-  streams.push({ query: `${base} in:inbox ${PROMOTIONAL}${extra}`, max: 150 });
+  streams.push({ query: `${base} in:inbox ${PROMOTIONAL}${extra}`, max: 150, deferred: true });
   return streams;
 }
 
@@ -486,38 +510,56 @@ async function fetchAccountPool(
     getUserLabelNames(session),
   ]);
 
-  // Stream order is priority order; a message can only ever be in one stream.
-  const ids: string[] = [];
+  // Stream order is priority order, and a message can only be in one stream.
   let truncated = false;
-  for (const list of lists) {
-    if (!list) continue;
-    if (list.data.nextPageToken) truncated = true;
-    for (const message of list.data.messages ?? []) {
-      if (message.id) ids.push(message.id);
-    }
-  }
-
-  const metadata = await mapWithConcurrency(ids, METADATA_CONCURRENCY, (id) => getMetadata(session, id));
+  const idsWhere = (deferred: boolean): string[] => {
+    const ids: string[] = [];
+    lists.forEach((list, index) => {
+      if (!list || Boolean(streams[index].deferred) !== deferred) return;
+      if (list.data.nextPageToken) truncated = true;
+      for (const message of list.data.messages ?? []) {
+        if (message.id) ids.push(message.id);
+      }
+    });
+    return ids;
+  };
 
   let skippedBlocked = 0;
   let skippedFiltered = 0;
+  let read = 0;
   const entries: PoolEntry[] = [];
-  for (const message of metadata) {
-    if (!message) continue;
-    const described = describeMessage(account.email, message, userLabelNames);
-    if (described.kind === "entry") entries.push(described.entry);
-    else if (described.kind === "blocked") skippedBlocked += 1;
-    else skippedFiltered += 1;
-  }
+
+  const loadMetadata = async (ids: string[]) => {
+    const metadata = await mapWithConcurrency(ids, METADATA_CONCURRENCY, (id) => getMetadata(session, id));
+    for (const message of metadata) {
+      if (!message) continue;
+      const described = describeMessage(account.email, message, userLabelNames);
+      if (described.kind === "entry") entries.push(described.entry);
+      else if (described.kind === "blocked") skippedBlocked += 1;
+      else skippedFiltered += 1;
+    }
+  };
 
   // Priority senders first, so that if time runs out it is the least
   // important reads that are left undone.
-  const toRead = entries
-    .filter((entry) => entry.readInFull)
-    .sort((a, b) => Number(b.priority) - Number(a.priority));
-  const outcomes = await mapWithConcurrency(toRead, READ_CONCURRENCY, (entry) =>
-    readCandidateInFull(session, entry, budget),
-  );
+  const readPending = async () => {
+    const pending = entries
+      .filter((entry) => entry.readInFull && !entry.attempted)
+      .sort((a, b) => Number(b.priority) - Number(a.priority));
+    const outcomes = await mapWithConcurrency(pending, READ_CONCURRENCY, (entry) => {
+      entry.attempted = true;
+      return readCandidateInFull(session, entry, budget);
+    });
+    read += outcomes.filter(Boolean).length;
+  };
+
+  // The order is the point. The mail most likely to matter is described and
+  // read first; the promotional inbox — a safety net for the odd misfiled
+  // message — is described last, with whatever time and quota are left.
+  await loadMetadata(idsWhere(false));
+  await readPending();
+  await loadMetadata(idsWhere(true));
+  await readPending();
 
   // Mail a filter moved out of the inbox, that looks like a mailing list, and
   // turned out to hold no date, deadline, payment or attachment, is filtered
@@ -533,11 +575,30 @@ async function fetchAccountPool(
     email: account.email,
     candidates: kept.map((entry) => entry.candidate),
     truncated,
-    read: outcomes.filter(Boolean).length,
+    read,
     skippedBlocked,
     skippedFiltered,
     stats: session.stats,
   };
+}
+
+// Rejects if `work` takes longer than `ms`. The work itself keeps running
+// (there is no cancelling a Gmail call in flight), but the run no longer
+// waits for it.
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out after ${ms}ms`)), ms);
+    work.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 export interface TriagePoolStats {
@@ -591,7 +652,9 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
   };
 
   const results = await Promise.allSettled(
-    accounts.map((account) => fetchAccountPool(account, streams, budget)),
+    accounts.map((account) =>
+      withTimeout(fetchAccountPool(account, streams, budget), ACCOUNT_TIMEOUT_MS),
+    ),
   );
 
   const stats: TriagePoolStats = {

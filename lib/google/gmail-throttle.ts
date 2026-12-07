@@ -6,9 +6,15 @@
 // inside that, and reacts properly when Google says "slow down". It has no
 // imports, so it can be tested with simulated errors.
 
-export const REQUESTS_PER_SECOND = 12;
+export const REQUESTS_PER_SECOND = 16;
 export const QUOTA_PAUSE_MS = 8_000;
 export const MAX_CALL_ATTEMPTS = 4;
+
+export class BudgetExhausted extends Error {
+  constructor() {
+    super("Gmail time budget for this run is used up");
+  }
+}
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -16,9 +22,11 @@ export function sleep(ms: number): Promise<void> {
 
 // Spaces a mailbox's requests out, and lets any caller halt them all for a
 // while: a quota error means "wait for the minute to roll over", which is as
-// true for the next request as for the one that failed.
+// true for the next request as for the one that failed. `wait` gives up with
+// BudgetExhausted rather than sleep past the deadline it is given, so a pause
+// can never push a call beyond the run's time budget.
 export interface Pacer {
-  wait(): Promise<void>;
+  wait(deadline: number): Promise<void>;
   pause(ms: number): void;
 }
 
@@ -28,14 +36,17 @@ export function createPacer(requestsPerSecond: number): Pacer {
   let pausedUntil = 0;
 
   return {
-    async wait() {
+    async wait(deadline: number) {
       for (;;) {
         const now = Date.now();
+        if (now >= deadline) throw new BudgetExhausted();
         if (now < pausedUntil) {
+          if (pausedUntil >= deadline) throw new BudgetExhausted();
           await sleep(pausedUntil - now);
           continue;
         }
         const slot = Math.max(nextSlot, now);
+        if (slot >= deadline) throw new BudgetExhausted();
         nextSlot = slot + interval;
         if (slot > now) await sleep(slot - now);
         // A pause may have started while this request was queued for its slot.
@@ -70,12 +81,6 @@ export function createThrottle(
     deadline: Date.now() + budgetMs,
     stats: { quotaPauses: 0, failures: 0 },
   };
-}
-
-export class BudgetExhausted extends Error {
-  constructor() {
-    super("Gmail time budget for this run is used up");
-  }
 }
 
 export type GmailFailure = "quota" | "transient" | "fatal";
@@ -147,7 +152,7 @@ export async function throttled<T>(
 
   for (let attempt = 1; ; attempt += 1) {
     if (Date.now() > state.deadline) throw new BudgetExhausted();
-    await state.pacer.wait();
+    await state.pacer.wait(state.deadline);
     try {
       return await call();
     } catch (err) {

@@ -7,7 +7,9 @@
 // imports, so it can be tested with simulated errors.
 
 export const REQUESTS_PER_SECOND = 16;
-export const QUOTA_PAUSE_MS = 8_000;
+// The first pause after a quota error; consecutive ones double up to the cap.
+export const QUOTA_PAUSE_MS = 3_000;
+export const MAX_QUOTA_PAUSE_MS = 12_000;
 export const MAX_CALL_ATTEMPTS = 4;
 
 export class BudgetExhausted extends Error {
@@ -27,13 +29,21 @@ export function sleep(ms: number): Promise<void> {
 // can never push a call beyond the run's time budget.
 export interface Pacer {
   wait(deadline: number): Promise<void>;
-  pause(ms: number): void;
+  // Gmail said "quota": hold every request for a bit. The first pause is
+  // `basePauseMs`; if Gmail is still refusing straight after, each pause
+  // doubles (up to MAX_QUOTA_PAUSE_MS). Several in-flight calls failing at
+  // once count as one refusal, not several. Returns true when this call is
+  // what started the pause.
+  quotaHit(basePauseMs: number): boolean;
+  // A call got through — the next quota error starts from a short pause again.
+  succeeded(): void;
 }
 
 export function createPacer(requestsPerSecond: number): Pacer {
   const interval = 1000 / requestsPerSecond;
   let nextSlot = 0;
   let pausedUntil = 0;
+  let streak = 0;
 
   return {
     async wait(deadline: number) {
@@ -54,8 +64,15 @@ export function createPacer(requestsPerSecond: number): Pacer {
         return;
       }
     },
-    pause(ms: number) {
-      pausedUntil = Math.max(pausedUntil, Date.now() + ms);
+    quotaHit(basePauseMs: number) {
+      const now = Date.now();
+      if (now < pausedUntil) return false; // already paused: this is the same refusal
+      streak += 1;
+      pausedUntil = now + Math.min(basePauseMs * 2 ** (streak - 1), MAX_QUOTA_PAUSE_MS);
+      return true;
+    },
+    succeeded() {
+      streak = 0;
     },
   };
 }
@@ -154,7 +171,9 @@ export async function throttled<T>(
     if (Date.now() > state.deadline) throw new BudgetExhausted();
     await state.pacer.wait(state.deadline);
     try {
-      return await call();
+      const result = await call();
+      state.pacer.succeeded();
+      return result;
     } catch (err) {
       const kind = classifyGmailError(err);
       if (kind === "fatal" || attempt >= maxAttempts) {
@@ -166,8 +185,7 @@ export async function throttled<T>(
         throw err;
       }
       if (kind === "quota") {
-        state.stats.quotaPauses += 1;
-        state.pacer.pause(quotaPauseMs);
+        if (state.pacer.quotaHit(quotaPauseMs)) state.stats.quotaPauses += 1;
       } else {
         await sleep(Math.min(400 * 2 ** (attempt - 1), quotaPauseMs));
       }

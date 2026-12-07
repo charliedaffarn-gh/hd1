@@ -51,10 +51,10 @@ const READ_CONCURRENCY = 4;
 // No new Gmail call starts after TOTAL_BUDGET_MS, and no new full read after
 // READ_BUDGET_MS, so a slow or throttled run still returns (partial, and
 // flagged in the stats) inside the function's 60-second limit.
-const TOTAL_BUDGET_MS = 42_000;
-const READ_BUDGET_MS = 34_000;
+const TOTAL_BUDGET_MS = 46_000;
+const READ_BUDGET_MS = 38_000;
 // A mailbox that hangs outright must not take the whole run down with it.
-const ACCOUNT_TIMEOUT_MS = 46_000;
+const ACCOUNT_TIMEOUT_MS = 52_000;
 const MAX_ATTACHMENTS_READ_PER_RUN = 15;
 const MAX_ATTACHMENTS_READ_PER_MESSAGE = 2;
 const MAX_ATTACHMENTS_LISTED_PER_MESSAGE = 5;

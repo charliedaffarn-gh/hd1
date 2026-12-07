@@ -3,6 +3,7 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
 import { londonToday } from "@/lib/london-date";
 import { buildTriageInstructions } from "@/lib/triage-criteria";
+import { toFeedMessage } from "@/lib/triage-feed";
 import { normaliseTriageDates } from "@/lib/triage-dates";
 import type { TriageCandidate, TriageDate } from "@/types";
 
@@ -64,7 +65,7 @@ Return every kept message as an item with its id (copied exactly), its reason an
     messages: [
       {
         role: "user",
-        content: `Candidate messages (JSON):\n${JSON.stringify(messages)}`,
+        content: `Candidate messages (JSON):\n${JSON.stringify(messages.map(toFeedMessage))}`,
       },
     ],
     output_config: { format: zodOutputFormat(TriageResultSchema) },

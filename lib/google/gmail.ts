@@ -24,16 +24,21 @@ const DEFAULT_ATTENTION_LABEL = "NeedsAttention";
 const MAX_FLAGGED_PER_ACCOUNT = 20;
 
 // The triage looks at *everything* that arrived in a recent window, not "the
-// newest N". The busiest family inbox gets ~50 messages a day, so a fixed
+// newest N". The busiest family inbox gets ~60 messages a day, so a fixed
 // 40-message cap used to cover only the last ~10 hours — a school notice that
 // landed mid-morning was already out of reach by the 05:00 run.
 const DEFAULT_TRIAGE_WINDOW_DAYS = 3;
+// The ceiling for the env var; a one-off request (?days= on the feed) may go
+// further, e.g. to back-fill dates from older school letters.
 const MAX_TRIAGE_WINDOW_DAYS = 14;
-const MAX_TRIAGE_CANDIDATES_PER_ACCOUNT = 200;
-const MAX_TRIAGE_CANDIDATES_TOTAL = 400;
+const MAX_REQUESTED_WINDOW_DAYS = 60;
+// The inbox and the mail that skipped it are fetched separately so neither
+// can crowd the other out of its cap.
+const MAX_INBOX_PER_ACCOUNT = 200;
+const MAX_FILTERED_PER_ACCOUNT = 300;
+const MAX_TRIAGE_CANDIDATES_TOTAL = 500;
+const MAX_EXTRA_QUERY_LENGTH = 300;
 
-// Gmail allows ~250 quota units per user per second and a message fetch costs
-// 5, so ~50 fetches a second per mailbox. Stay comfortably under that.
 const METADATA_CONCURRENCY = 6;
 const READ_CONCURRENCY = 4;
 // Reading bodies and attachments is best-effort: past this point remaining
@@ -130,14 +135,21 @@ function getTriageWindowDays(): number {
   return Math.min(Math.floor(parsed), MAX_TRIAGE_WINDOW_DAYS);
 }
 
-// Everything recent that a person could still act on: mail in the inbox, plus
-// anything *unread* that skipped it. A Gmail filter that archives a sender
-// (an eBay seller notice, say) takes it out of `in:inbox` but not out of
-// sight of the people who need to read it — unread + not in the inbox is
-// exactly the mail nobody has looked at. Read-and-archived mail is treated as
-// handled, as before.
-function buildTriageQuery(windowDays: number): string {
-  return `newer_than:${windowDays}d -in:sent -in:drafts -in:chats (in:inbox OR is:unread)`;
+// What a run should look at, in two streams:
+//   - everything in the inbox, and
+//   - mail that skipped it AND is still unread. Some of the family's Gmail
+//     accounts file nearly everything out of the inbox with a filter (one had
+//     166 of 171 recent messages outside it), so `in:inbox` alone was blind to
+//     them — that is how an eBay "dispatch by" notice was missed. Unread +
+//     not in the inbox is exactly the mail nobody has looked at. Read-and-
+//     archived mail is treated as handled, as before.
+function buildTriageQueries(windowDays: number, extraQuery?: string): { inbox: string; filtered: string } {
+  const base = `newer_than:${windowDays}d -in:sent -in:drafts -in:chats`;
+  const extra = extraQuery ? ` (${extraQuery})` : "";
+  return {
+    inbox: `${base} in:inbox${extra}`,
+    filtered: `${base} is:unread -in:inbox${extra}`,
+  };
 }
 
 function createGmail(refreshToken: string): gmail_v1.Gmail {
@@ -250,19 +262,30 @@ async function getUserLabelNames(gmail: gmail_v1.Gmail): Promise<Map<string, str
 interface PoolEntry {
   candidate: TriageCandidate;
   gmailId: string;
+  inInbox: boolean;
+  // A sender or label the family can't afford to miss (config/email-priority.json).
+  priority: boolean;
   // Worth fetching the whole message (body + attachments) rather than just
   // its metadata.
   readInFull: boolean;
 }
 
+type Described =
+  | { kind: "entry"; entry: PoolEntry }
+  | { kind: "blocked" }
+  // Promotional mail that a filter already moved out of the inbox: the family
+  // chose not to see it, and it isn't from a sender that matters.
+  | { kind: "filtered-promotion" };
+
 function describeMessage(
   accountEmail: string,
   message: gmail_v1.Schema$Message,
   userLabelNames: Map<string, string>,
-): PoolEntry | null {
+): Described {
   const from = getHeader(message, "From");
   const fromEmail = parseFromEmail(from);
   const labelIds = message.labelIds ?? [];
+  const inInbox = labelIds.includes("INBOX");
 
   const userLabels = labelIds
     .map((id) => userLabelNames.get(id))
@@ -273,11 +296,15 @@ function describeMessage(
     labelIds.includes("STARRED") ||
     userLabels.some((name) => PRIORITY_LABELS.has(name.toLowerCase()));
   const bulkCategory = labelIds.some((id) => BULK_CATEGORY_IDS.has(id)) && !priority;
+  if (bulkCategory && !inInbox) return { kind: "filtered-promotion" };
+
   const bulk = !priority && (bulkCategory || Boolean(getHeader(message, "List-Unsubscribe")));
 
-  const base = toBaseMessage(accountEmail, message, bulkCategory ? BULK_SNIPPET_MAX : SNIPPET_MAX);
-  if (matchesBlockRule(from, base.subject, base.snippet)) return null;
+  const base = toBaseMessage(accountEmail, message, bulk ? BULK_SNIPPET_MAX : SNIPPET_MAX);
+  if (matchesBlockRule(from, base.subject, base.snippet)) return { kind: "blocked" };
 
+  // "Unread" is deliberately not a label here: it is true of ~95% of the mail
+  // the family receives, so it would say nothing and cost a word per message.
   const labels: string[] = [];
   for (const id of labelIds) {
     const category = CATEGORY_NAMES[id];
@@ -285,14 +312,18 @@ function describeMessage(
   }
   if (labelIds.includes("STARRED")) labels.push("starred");
   if (labelIds.includes("IMPORTANT")) labels.push("important");
-  if (labelIds.includes("UNREAD")) labels.push("unread");
-  if (!labelIds.includes("INBOX")) labels.push("not in inbox");
+  if (!inInbox) labels.push("not in inbox");
   labels.push(...userLabels);
 
   return {
-    candidate: { ...base, labels, bulk },
-    gmailId: message.id ?? "",
-    readInFull: priority || !bulkCategory,
+    kind: "entry",
+    entry: {
+      candidate: { ...base, labels, bulk },
+      gmailId: message.id ?? "",
+      inInbox,
+      priority,
+      readInFull: priority || !bulkCategory,
+    },
   };
 }
 
@@ -406,37 +437,47 @@ async function readCandidateInFull(
 interface AccountPool {
   email: string;
   candidates: TriageCandidate[];
-  listed: number;
   truncated: boolean;
   read: number;
+  skippedBlocked: number;
+  skippedFiltered: number;
 }
 
 async function fetchAccountPool(
   account: { email: string; refreshToken: string },
-  query: string,
+  queries: { inbox: string; filtered: string },
   budget: ReadBudget,
 ): Promise<AccountPool> {
   const gmail = createGmail(account.refreshToken);
 
-  const [list, userLabelNames] = await Promise.all([
+  const [inboxList, filteredList, userLabelNames] = await Promise.all([
+    withRetry(() =>
+      gmail.users.messages.list({ userId: "me", q: queries.inbox, maxResults: MAX_INBOX_PER_ACCOUNT }),
+    ),
     withRetry(() =>
       gmail.users.messages.list({
         userId: "me",
-        q: query,
-        maxResults: MAX_TRIAGE_CANDIDATES_PER_ACCOUNT,
+        q: queries.filtered,
+        maxResults: MAX_FILTERED_PER_ACCOUNT,
       }),
     ),
     getUserLabelNames(gmail),
   ]);
 
-  const ids = (list.data.messages ?? []).map((message) => message.id).filter((id): id is string => !!id);
+  const idsOf = (messages: gmail_v1.Schema$Message[] | undefined) =>
+    (messages ?? []).map((message) => message.id).filter((id): id is string => !!id);
+  const ids = [...idsOf(inboxList.data.messages), ...idsOf(filteredList.data.messages)];
   const metadata = await mapWithConcurrency(ids, METADATA_CONCURRENCY, (id) => getMetadata(gmail, id));
 
+  let skippedBlocked = 0;
+  let skippedFiltered = 0;
   const entries: PoolEntry[] = [];
   for (const message of metadata) {
     if (!message) continue;
-    const entry = describeMessage(account.email, message, userLabelNames);
-    if (entry) entries.push(entry);
+    const described = describeMessage(account.email, message, userLabelNames);
+    if (described.kind === "entry") entries.push(described.entry);
+    else if (described.kind === "blocked") skippedBlocked += 1;
+    else skippedFiltered += 1;
   }
 
   const toRead = entries.filter((entry) => entry.readInFull);
@@ -444,12 +485,23 @@ async function fetchAccountPool(
     readCandidateInFull(gmail, entry, budget),
   );
 
+  // Mail a filter moved out of the inbox, that looks like a mailing list, and
+  // turned out to hold no date, deadline, payment or attachment, is filtered
+  // newsletter noise. (One that does — an eBay "post by 04 Dec" — stays.)
+  const kept = entries.filter((entry) => {
+    if (entry.inInbox || entry.priority || !entry.candidate.bulk) return true;
+    const candidate = entry.candidate;
+    return Boolean(candidate.keyLines?.length) || Boolean(candidate.attachments?.length);
+  });
+  skippedFiltered += entries.length - kept.length;
+
   return {
     email: account.email,
-    candidates: entries.map((entry) => entry.candidate),
-    listed: ids.length,
-    truncated: Boolean(list.data.nextPageToken),
+    candidates: kept.map((entry) => entry.candidate),
+    truncated: Boolean(inboxList.data.nextPageToken) || Boolean(filteredList.data.nextPageToken),
     read: outcomes.filter(Boolean).length,
+    skippedBlocked,
+    skippedFiltered,
   };
 }
 
@@ -460,6 +512,10 @@ export interface TriagePoolStats {
   candidates: number;
   readInFull: number;
   attachmentsRead: number;
+  // Filtered-out promotional mail (and the blocklist's catches) that never
+  // reached the triage.
+  skippedFiltered: number;
+  skippedBlocked: number;
   perAccount: Record<string, number>;
   // Accounts with more mail in the window than the per-account cap.
   cappedAccounts: string[];
@@ -470,11 +526,23 @@ export interface TriagePool {
   stats: TriagePoolStats;
 }
 
+export interface TriageOptions {
+  // Look back this many days instead of the configured window (max 60). For a
+  // one-off back-fill, e.g. picking up dates from older school letters.
+  windowDays?: number;
+  // Extra Gmail search terms every message must also match, e.g.
+  // "from:(@hgs.herts.sch.uk)".
+  extraQuery?: string;
+}
+
 // Everything recent across every connected account, with bodies and
 // attachments read where it is worth it, for the email triage to judge.
-export async function getTriageCandidates(): Promise<TriagePool> {
-  const windowDays = getTriageWindowDays();
-  const query = buildTriageQuery(windowDays);
+export async function getTriageCandidates(options: TriageOptions = {}): Promise<TriagePool> {
+  const windowDays = options.windowDays
+    ? Math.min(Math.max(Math.floor(options.windowDays), 1), MAX_REQUESTED_WINDOW_DAYS)
+    : getTriageWindowDays();
+  const extraQuery = options.extraQuery?.trim().slice(0, MAX_EXTRA_QUERY_LENGTH) || undefined;
+  const queries = buildTriageQueries(windowDays, extraQuery);
   const accounts = await listAccountsWithTokens();
   const budget: ReadBudget = {
     deadline: Date.now() + READ_BUDGET_MS,
@@ -482,7 +550,7 @@ export async function getTriageCandidates(): Promise<TriagePool> {
   };
 
   const results = await Promise.allSettled(
-    accounts.map((account) => fetchAccountPool(account, query, budget)),
+    accounts.map((account) => fetchAccountPool(account, queries, budget)),
   );
 
   const stats: TriagePoolStats = {
@@ -492,6 +560,8 @@ export async function getTriageCandidates(): Promise<TriagePool> {
     candidates: 0,
     readInFull: 0,
     attachmentsRead: 0,
+    skippedFiltered: 0,
+    skippedBlocked: 0,
     perAccount: {},
     cappedAccounts: [],
   };
@@ -507,6 +577,8 @@ export async function getTriageCandidates(): Promise<TriagePool> {
     candidates.push(...pool.candidates);
     stats.perAccount[pool.email] = pool.candidates.length;
     stats.readInFull += pool.read;
+    stats.skippedFiltered += pool.skippedFiltered;
+    stats.skippedBlocked += pool.skippedBlocked;
     if (pool.truncated) stats.cappedAccounts.push(pool.email);
   });
   // The attachment budget is shared by every account running at once, so it
@@ -522,7 +594,7 @@ export async function getTriageCandidates(): Promise<TriagePool> {
   }
   if (stats.cappedAccounts.length > 0) {
     console.warn(
-      `More than ${MAX_TRIAGE_CANDIDATES_PER_ACCOUNT} messages in the ${windowDays}-day window for: ${stats.cappedAccounts.join(", ")}`,
+      `More mail than the per-account cap in the ${windowDays}-day window for ${stats.cappedAccounts.length} account(s).`,
     );
   }
 

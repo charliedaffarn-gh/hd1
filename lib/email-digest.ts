@@ -60,6 +60,24 @@ export interface TriagedMessage {
   dates: TriageDate[];
 }
 
+// Saves the dates a triage found, for the Calendar panel. Best-effort: a
+// failure here is logged, never allowed to lose the digest.
+async function saveDates(triaged: TriagedMessage[]): Promise<number> {
+  try {
+    return await saveEmailDates(
+      triaged.map(({ message, dates }) => ({
+        messageId: message.id,
+        from: message.from,
+        subject: message.subject,
+        dates,
+      })),
+    );
+  } catch (err) {
+    console.error("Failed to save dates from email:", err);
+    return 0;
+  }
+}
+
 // Stores a finished triage from either path: the digest the Email panel
 // reads, plus the dates the Calendar panel reads. The dates are best-effort —
 // if saving them fails the digest is still stored, since that's the part the
@@ -70,22 +88,13 @@ export async function storeTriageResult(
   const digest = await storeDigest(
     triaged.map(({ message, reason }) => ({ ...toRawMessage(message), reason })),
   );
+  return { digest, datesSaved: await saveDates(triaged) };
+}
 
-  let datesSaved = 0;
-  try {
-    datesSaved = await saveEmailDates(
-      triaged.map(({ message, dates }) => ({
-        messageId: message.id,
-        from: message.from,
-        subject: message.subject,
-        dates,
-      })),
-    );
-  } catch (err) {
-    console.error("Failed to save dates from email:", err);
-  }
-
-  return { digest, datesSaved };
+// For a one-off back-fill (dates from older school letters): saves the dates
+// only and leaves the Email panel's digest exactly as it was.
+export async function storeDatesOnly(triaged: TriagedMessage[]): Promise<number> {
+  return saveDates(triaged);
 }
 
 export async function computeAndStoreDigest(): Promise<EmailDigest> {

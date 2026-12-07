@@ -1,7 +1,12 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { z } from "zod";
-import { computeAndStoreDigest, storeTriageResult, type TriagedMessage } from "@/lib/email-digest";
+import {
+  computeAndStoreDigest,
+  storeDatesOnly,
+  storeTriageResult,
+  type TriagedMessage,
+} from "@/lib/email-digest";
 import { getMessageSummaries } from "@/lib/google/gmail";
 import { londonToday } from "@/lib/london-date";
 import { normaliseTriageDates } from "@/lib/triage-dates";
@@ -48,7 +53,12 @@ const ImportItemSchema = z.object({
   sourceEmail: z.string().optional(),
 });
 
-const ImportBodySchema = z.object({ items: z.array(ImportItemSchema) });
+// `datesOnly` is for one-off back-fills: save the calendar dates but leave
+// the Email panel's digest untouched.
+const ImportBodySchema = z.object({
+  items: z.array(ImportItemSchema),
+  datesOnly: z.boolean().optional(),
+});
 
 type ImportItem = z.infer<typeof ImportItemSchema>;
 
@@ -125,7 +135,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Could not identify any of the kept messages" }, { status: 502 });
     }
 
+    if (parsed.data.datesOnly) {
+      const datesSaved = await storeDatesOnly(triaged);
+      console.info(`Email dates import (digest untouched): ${datesSaved} date(s) saved, ${skipped} skipped`);
+      return NextResponse.json({ ok: true, datesOnly: true, datesSaved, skipped });
+    }
+
     const { digest, datesSaved } = await storeTriageResult(triaged);
+    console.info(
+      `Email digest import: ${digest.items.length} kept, ${datesSaved} date(s) saved, ${skipped} skipped`,
+    );
     return NextResponse.json({
       ok: true,
       computedAt: digest.computedAt,

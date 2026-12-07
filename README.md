@@ -95,13 +95,17 @@ marketing, newsletters, receipts and calendar notifications are filtered
 out, and unread status plays no part in the judgment — a read-but-unactioned
 notice is exactly what this should still catch.
 
-**What the triage looks at.** The pool is *everything that arrived in the
-last `GMAIL_TRIAGE_WINDOW_DAYS`* (default 3, max 14) that is in the inbox,
-plus anything **unread that skipped the inbox** (so mail a Gmail filter
-archives — an eBay seller notice, say — isn't invisible). It is not "the
-newest N": one family inbox receives ~50 messages a day, so a fixed cap
-used to push a mid-morning school email out of reach before the next run.
-Mail that has been read *and* archived is treated as handled.
+**What the triage looks at.** Two streams per account, over the last
+`GMAIL_TRIAGE_WINDOW_DAYS` (default 3, max 14): everything **in the inbox**,
+and everything **unread that a Gmail filter moved out of the inbox**. The
+second matters: some family accounts file nearly all their mail out of the
+inbox (one had 166 of 171 recent messages outside it), so an inbox-only
+triage was blind to them — which is how an eBay "dispatch by" notice was
+missed. Filtered mail is only kept if it isn't promotional, or if reading it
+turned up a date, deadline, payment or attachment. The pool is not "the
+newest N": one inbox receives ~60 messages a day, so a fixed cap used to push
+a mid-morning school email out of reach before the next run. Mail that has
+been read *and* archived is treated as handled.
 
 It doesn't judge from the subject and Gmail's 200-character snippet alone,
 because the deadline is rarely there. For anything not filed under Gmail's
@@ -137,6 +141,12 @@ row is what the panel shows:
    `DIGEST_IMPORT_SECRET` bearer secret. Costs nothing beyond your existing
    Claude usage; the tradeoff is it depends on that Routine continuing to
    fire reliably, rather than Vercel's fully self-contained cron.
+
+For a one-off **back-fill** — say, picking up dates from school letters sent
+weeks ago — `GET /api/cron/raw-inbox?days=30&q=from:(@hgs.herts.sch.uk)` looks
+further back (up to 60 days) at just the mail matching the extra Gmail search,
+and posting `{"datesOnly": true, "items": [...]}` saves those calendar dates
+without replacing the Email panel's digest.
 
 **Dates from email → Calendar.** Alongside each kept message the triage
 returns the concrete dates in it ("non-uniform day on the 21st", "payment

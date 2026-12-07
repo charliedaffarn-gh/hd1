@@ -154,6 +154,11 @@ row is what the panel shows:
    Claude usage; the tradeoff is it depends on that Routine continuing to
    fire reliably, rather than Vercel's fully self-contained cron.
 
+`GET /api/cron/digest-state` (same bearer token) shows what the last run left
+on the dashboard — the kept emails with their reasons, and the upcoming dates
+over the next 60 days — which is the easy way to check a run without the
+dashboard passcode.
+
 For a one-off **back-fill** — say, picking up dates from school letters sent
 weeks ago — `GET /api/cron/raw-inbox?days=30&q=from:(@hgs.herts.sch.uk)` looks
 further back (up to 60 days) at just the mail matching the extra Gmail search,

@@ -158,6 +158,32 @@ function createGmail(refreshToken: string): gmail_v1.Gmail {
   return google.gmail({ version: "v1", auth: client });
 }
 
+// A one-line, content-free description of a failed Gmail call: the HTTP status,
+// Google's reason and — for quota errors — which limit was hit and its value.
+function describeGmailError(err: unknown): string {
+  const e = err as {
+    code?: unknown;
+    message?: string;
+    response?: {
+      status?: number;
+      data?: {
+        error?: {
+          errors?: { reason?: string }[];
+          details?: { reason?: string; metadata?: Record<string, string> }[];
+        };
+      };
+    };
+  };
+  const error = e.response?.data?.error;
+  const info = error?.details?.find((detail) => detail.metadata);
+  const parts = [`status=${e.response?.status ?? String(e.code ?? "?")}`];
+  if (info?.reason) parts.push(`reason=${info.reason}`);
+  if (error?.errors?.[0]?.reason) parts.push(`gmailReason=${error.errors[0].reason}`);
+  if (info?.metadata?.quota_limit) parts.push(`limit=${info.metadata.quota_limit}`);
+  if (info?.metadata?.quota_limit_value) parts.push(`limitValue=${info.metadata.quota_limit_value}`);
+  return parts.join(" ");
+}
+
 // Retries a Gmail call a couple of times when it fails with a rate-limit or
 // transient server error, backing off between attempts. A single throttled
 // request must not cost a whole mailbox its place in the triage.
@@ -211,7 +237,7 @@ async function getMetadata(
     );
     return data;
   } catch (err) {
-    console.error("Failed to fetch Gmail message metadata:", err instanceof Error ? err.message : err);
+    console.error("Failed to fetch Gmail message metadata:", describeGmailError(err));
     return null;
   }
 }
@@ -429,7 +455,7 @@ async function readCandidateInFull(
     if (attachments.length > 0) entry.candidate.attachments = attachments;
     return true;
   } catch (err) {
-    console.error("Failed to read Gmail message in full:", err instanceof Error ? err.message : err);
+    console.error("Failed to read Gmail message in full:", describeGmailError(err));
     return false;
   }
 }

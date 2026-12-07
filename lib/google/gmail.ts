@@ -13,6 +13,13 @@ import {
 } from "@/lib/email-content";
 import { buildOAuth2Client } from "./oauth";
 import { parseMessagePayload, type ParsedAttachment } from "./gmail-parse";
+import {
+  createThrottle,
+  describeGmailError,
+  throttled,
+  type SessionStats,
+  type ThrottleState,
+} from "./gmail-throttle";
 import type { RawEmailMessage, TriageAttachment, TriageCandidate } from "@/types";
 // Imported (not read via fs at request time) so Vercel's build always
 // bundles them correctly — a runtime fs.readFileSync on a repo file is not
@@ -32,17 +39,18 @@ const DEFAULT_TRIAGE_WINDOW_DAYS = 3;
 // further, e.g. to back-fill dates from older school letters.
 const MAX_TRIAGE_WINDOW_DAYS = 14;
 const MAX_REQUESTED_WINDOW_DAYS = 60;
-// The inbox and the mail that skipped it are fetched separately so neither
-// can crowd the other out of its cap.
-const MAX_INBOX_PER_ACCOUNT = 200;
-const MAX_FILTERED_PER_ACCOUNT = 300;
-const MAX_TRIAGE_CANDIDATES_TOTAL = 500;
 const MAX_EXTRA_QUERY_LENGTH = 300;
+const MAX_TRIAGE_CANDIDATES_TOTAL = 500;
 
+// Gmail gives each mailbox 6,000 quota units a minute (see gmail-throttle.ts),
+// so the order things are fetched in matters: the mail most likely to matter
+// goes first, and what is left unfetched when time runs out is the tail.
 const METADATA_CONCURRENCY = 6;
 const READ_CONCURRENCY = 4;
-// Reading bodies and attachments is best-effort: past this point remaining
-// messages are passed on with just their sender/subject/snippet.
+// No new Gmail call starts after TOTAL_BUDGET_MS, and no new full read after
+// READ_BUDGET_MS, so a slow or throttled run still returns (partial, and
+// flagged in the stats) inside the function's 60-second limit.
+const TOTAL_BUDGET_MS = 50_000;
 const READ_BUDGET_MS = 40_000;
 const MAX_ATTACHMENTS_READ_PER_RUN = 15;
 const MAX_ATTACHMENTS_READ_PER_MESSAGE = 2;
@@ -135,72 +143,24 @@ function getTriageWindowDays(): number {
   return Math.min(Math.floor(parsed), MAX_TRIAGE_WINDOW_DAYS);
 }
 
-// What a run should look at, in two streams:
-//   - everything in the inbox, and
-//   - mail that skipped it AND is still unread. Some of the family's Gmail
-//     accounts file nearly everything out of the inbox with a filter (one had
-//     166 of 171 recent messages outside it), so `in:inbox` alone was blind to
-//     them — that is how an eBay "dispatch by" notice was missed. Unread +
-//     not in the inbox is exactly the mail nobody has looked at. Read-and-
-//     archived mail is treated as handled, as before.
-function buildTriageQueries(windowDays: number, extraQuery?: string): { inbox: string; filtered: string } {
-  const base = `newer_than:${windowDays}d -in:sent -in:drafts -in:chats`;
-  const extra = extraQuery ? ` (${extraQuery})` : "";
-  return {
-    inbox: `${base} in:inbox${extra}`,
-    filtered: `${base} is:unread -in:inbox${extra}`,
-  };
+// ---------------------------------------------------------------------------
+// One mailbox's connection
+// ---------------------------------------------------------------------------
+
+// The Gmail client plus that mailbox's pacing, time budget and failure
+// counters (see gmail-throttle.ts for why each mailbox is paced separately).
+interface GmailSession extends ThrottleState {
+  api: gmail_v1.Gmail;
 }
 
-function createGmail(refreshToken: string): gmail_v1.Gmail {
+function createSession(refreshToken: string, budgetMs: number): GmailSession {
   const client = buildOAuth2Client();
   client.setCredentials({ refresh_token: refreshToken });
-  return google.gmail({ version: "v1", auth: client });
+  return { api: google.gmail({ version: "v1", auth: client }), ...createThrottle(budgetMs) };
 }
 
-// A one-line, content-free description of a failed Gmail call: the HTTP status,
-// Google's reason and — for quota errors — which limit was hit and its value.
-function describeGmailError(err: unknown): string {
-  const e = err as {
-    code?: unknown;
-    message?: string;
-    response?: {
-      status?: number;
-      data?: {
-        error?: {
-          errors?: { reason?: string }[];
-          details?: { reason?: string; metadata?: Record<string, string> }[];
-        };
-      };
-    };
-  };
-  const error = e.response?.data?.error;
-  const info = error?.details?.find((detail) => detail.metadata);
-  const parts = [`status=${e.response?.status ?? String(e.code ?? "?")}`];
-  if (info?.reason) parts.push(`reason=${info.reason}`);
-  if (error?.errors?.[0]?.reason) parts.push(`gmailReason=${error.errors[0].reason}`);
-  if (info?.metadata?.quota_limit) parts.push(`limit=${info.metadata.quota_limit}`);
-  if (info?.metadata?.quota_limit_value) parts.push(`limitValue=${info.metadata.quota_limit_value}`);
-  return parts.join(" ");
-}
-
-// Retries a Gmail call a couple of times when it fails with a rate-limit or
-// transient server error, backing off between attempts. A single throttled
-// request must not cost a whole mailbox its place in the triage.
-async function withRetry<T>(call: () => Promise<T>, attempts = 3): Promise<T> {
-  let delayMs = 400;
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await call();
-    } catch (err) {
-      const failure = err as { code?: unknown; response?: { status?: number } };
-      const status = failure.response?.status ?? Number(failure.code);
-      const retryable = [429, 500, 502, 503, 504].includes(status);
-      if (!retryable || attempt >= attempts) throw err;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-      delayMs *= 3;
-    }
-  }
+function callGmail<T>(session: GmailSession, call: () => Promise<T>): Promise<T> {
+  return throttled(session, call);
 }
 
 // Runs `fn` over `items` with at most `limit` in flight. `fn` must handle its
@@ -223,12 +183,12 @@ async function mapWithConcurrency<T, R>(
 }
 
 async function getMetadata(
-  gmail: gmail_v1.Gmail,
+  session: GmailSession,
   id: string,
 ): Promise<gmail_v1.Schema$Message | null> {
   try {
-    const { data } = await withRetry(() =>
-      gmail.users.messages.get({
+    const { data } = await callGmail(session, () =>
+      session.api.users.messages.get({
         userId: "me",
         id,
         format: "metadata",
@@ -236,8 +196,7 @@ async function getMetadata(
       }),
     );
     return data;
-  } catch (err) {
-    console.error("Failed to fetch Gmail message metadata:", describeGmailError(err));
+  } catch {
     return null;
   }
 }
@@ -272,15 +231,15 @@ const CATEGORY_NAMES: Record<string, string> = {
 };
 const BULK_CATEGORY_IDS = new Set(["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"]);
 
-async function getUserLabelNames(gmail: gmail_v1.Gmail): Promise<Map<string, string>> {
+async function getUserLabelNames(session: GmailSession): Promise<Map<string, string>> {
   const names = new Map<string, string>();
   try {
-    const { data } = await withRetry(() => gmail.users.labels.list({ userId: "me" }));
+    const { data } = await callGmail(session, () => session.api.users.labels.list({ userId: "me" }));
     for (const label of data.labels ?? []) {
       if (label.type === "user" && label.id && label.name) names.set(label.id, label.name);
     }
-  } catch (err) {
-    console.error("Failed to list Gmail labels:", err instanceof Error ? err.message : err);
+  } catch {
+    // Labels are context, not essential — carry on without them.
   }
   return names;
 }
@@ -359,7 +318,7 @@ interface ReadBudget {
 }
 
 async function downloadAttachment(
-  gmail: gmail_v1.Gmail,
+  session: GmailSession,
   messageId: string,
   attachment: ParsedAttachment,
 ): Promise<Uint8Array | null> {
@@ -367,8 +326,8 @@ async function downloadAttachment(
     let encoded = attachment.data;
     if (!encoded && attachment.attachmentId) {
       const attachmentId = attachment.attachmentId;
-      const { data } = await withRetry(() =>
-        gmail.users.messages.attachments.get({ userId: "me", messageId, id: attachmentId }),
+      const { data } = await callGmail(session, () =>
+        session.api.users.messages.attachments.get({ userId: "me", messageId, id: attachmentId }),
       );
       encoded = data.data ?? undefined;
     }
@@ -377,14 +336,13 @@ async function downloadAttachment(
     // detaches) the buffer it is handed, which must not be Node's shared
     // Buffer pool.
     return new Uint8Array(Buffer.from(encoded, "base64url"));
-  } catch (err) {
-    console.error("Failed to download Gmail attachment:", err instanceof Error ? err.message : err);
+  } catch {
     return null;
   }
 }
 
 async function readAttachments(
-  gmail: gmail_v1.Gmail,
+  session: GmailSession,
   messageId: string,
   attachments: ParsedAttachment[],
   budget: ReadBudget,
@@ -408,7 +366,7 @@ async function readAttachments(
     if (readable) {
       readForMessage += 1;
       budget.attachmentsLeft -= 1;
-      const bytes = await downloadAttachment(gmail, messageId, attachment);
+      const bytes = await downloadAttachment(session, messageId, attachment);
       const text = bytes
         ? await extractAttachmentText({
             filename: attachment.filename,
@@ -432,15 +390,15 @@ async function readAttachments(
 // Fills in the body text, the key sentences and any attachment text. Mutates
 // `candidate`; on any failure the candidate simply stays metadata-only.
 async function readCandidateInFull(
-  gmail: gmail_v1.Gmail,
+  session: GmailSession,
   entry: PoolEntry,
   budget: ReadBudget,
 ): Promise<boolean> {
   if (Date.now() > budget.deadline) return false;
 
   try {
-    const { data } = await withRetry(() =>
-      gmail.users.messages.get({ userId: "me", id: entry.gmailId, format: "full" }),
+    const { data } = await callGmail(session, () =>
+      session.api.users.messages.get({ userId: "me", id: entry.gmailId, format: "full" }),
     );
     const parsed = parseMessagePayload(data.payload ?? undefined);
 
@@ -451,13 +409,53 @@ async function readCandidateInFull(
       if (summary.keyLines.length > 0) entry.candidate.keyLines = summary.keyLines;
     }
 
-    const attachments = await readAttachments(gmail, entry.gmailId, parsed.attachments, budget);
+    const attachments = await readAttachments(session, entry.gmailId, parsed.attachments, budget);
     if (attachments.length > 0) entry.candidate.attachments = attachments;
     return true;
-  } catch (err) {
-    console.error("Failed to read Gmail message in full:", describeGmailError(err));
+  } catch {
     return false;
   }
+}
+
+interface StreamSpec {
+  query: string;
+  max: number;
+}
+
+const NOT_PROMOTIONAL = "-category:promotions -category:social -category:forums";
+const PROMOTIONAL = "(category:promotions OR category:social OR category:forums)";
+
+// What a run should look at, in priority order — the order matters, because
+// when time or quota runs short it is the tail that goes unfetched:
+//   1. the inbox, minus Gmail's promotional tabs;
+//   2. mail a filter moved OUT of the inbox that is still unread, minus the
+//      promotional tabs. Some of the family's accounts file nearly everything
+//      out of the inbox (one had 166 of 171 recent messages outside it), so
+//      `in:inbox` alone was blind to them — which is how an eBay "dispatch by"
+//      notice was missed. Unread + not in the inbox is exactly the mail nobody
+//      has looked at; read-and-archived mail is treated as handled;
+//   3. priority senders (schools, the NHS...) that Gmail put in a promotional
+//      tab and a filter moved out of the inbox — rare, but costly to miss;
+//   4. the promotional inbox, last: a safety net for the odd real message that
+//      Gmail misfiled, read as sender + subject only.
+// Fetching Gmail's own promotional tabs out of the filtered streams, rather
+// than fetching them to discard them, is what keeps a run inside the quota.
+function buildTriageStreams(windowDays: number, extraQuery?: string): StreamSpec[] {
+  const base = `newer_than:${windowDays}d -in:sent -in:drafts -in:chats`;
+  const extra = extraQuery ? ` (${extraQuery})` : "";
+
+  const streams: StreamSpec[] = [
+    { query: `${base} in:inbox ${NOT_PROMOTIONAL}${extra}`, max: 200 },
+    { query: `${base} is:unread -in:inbox ${NOT_PROMOTIONAL}${extra}`, max: 200 },
+  ];
+  if (PRIORITY_DOMAINS.length > 0) {
+    streams.push({
+      query: `${base} is:unread -in:inbox ${PROMOTIONAL} from:(${PRIORITY_DOMAINS.join(" OR ")})${extra}`,
+      max: 50,
+    });
+  }
+  streams.push({ query: `${base} in:inbox ${PROMOTIONAL}${extra}`, max: 150 });
+  return streams;
 }
 
 interface AccountPool {
@@ -467,33 +465,39 @@ interface AccountPool {
   read: number;
   skippedBlocked: number;
   skippedFiltered: number;
+  stats: SessionStats;
 }
 
 async function fetchAccountPool(
   account: { email: string; refreshToken: string },
-  queries: { inbox: string; filtered: string },
+  streams: StreamSpec[],
   budget: ReadBudget,
 ): Promise<AccountPool> {
-  const gmail = createGmail(account.refreshToken);
+  const session = createSession(account.refreshToken, TOTAL_BUDGET_MS);
 
-  const [inboxList, filteredList, userLabelNames] = await Promise.all([
-    withRetry(() =>
-      gmail.users.messages.list({ userId: "me", q: queries.inbox, maxResults: MAX_INBOX_PER_ACCOUNT }),
+  const [lists, userLabelNames] = await Promise.all([
+    Promise.all(
+      streams.map((stream) =>
+        callGmail(session, () =>
+          session.api.users.messages.list({ userId: "me", q: stream.query, maxResults: stream.max }),
+        ).catch(() => null),
+      ),
     ),
-    withRetry(() =>
-      gmail.users.messages.list({
-        userId: "me",
-        q: queries.filtered,
-        maxResults: MAX_FILTERED_PER_ACCOUNT,
-      }),
-    ),
-    getUserLabelNames(gmail),
+    getUserLabelNames(session),
   ]);
 
-  const idsOf = (messages: gmail_v1.Schema$Message[] | undefined) =>
-    (messages ?? []).map((message) => message.id).filter((id): id is string => !!id);
-  const ids = [...idsOf(inboxList.data.messages), ...idsOf(filteredList.data.messages)];
-  const metadata = await mapWithConcurrency(ids, METADATA_CONCURRENCY, (id) => getMetadata(gmail, id));
+  // Stream order is priority order; a message can only ever be in one stream.
+  const ids: string[] = [];
+  let truncated = false;
+  for (const list of lists) {
+    if (!list) continue;
+    if (list.data.nextPageToken) truncated = true;
+    for (const message of list.data.messages ?? []) {
+      if (message.id) ids.push(message.id);
+    }
+  }
+
+  const metadata = await mapWithConcurrency(ids, METADATA_CONCURRENCY, (id) => getMetadata(session, id));
 
   let skippedBlocked = 0;
   let skippedFiltered = 0;
@@ -506,9 +510,13 @@ async function fetchAccountPool(
     else skippedFiltered += 1;
   }
 
-  const toRead = entries.filter((entry) => entry.readInFull);
+  // Priority senders first, so that if time runs out it is the least
+  // important reads that are left undone.
+  const toRead = entries
+    .filter((entry) => entry.readInFull)
+    .sort((a, b) => Number(b.priority) - Number(a.priority));
   const outcomes = await mapWithConcurrency(toRead, READ_CONCURRENCY, (entry) =>
-    readCandidateInFull(gmail, entry, budget),
+    readCandidateInFull(session, entry, budget),
   );
 
   // Mail a filter moved out of the inbox, that looks like a mailing list, and
@@ -524,10 +532,11 @@ async function fetchAccountPool(
   return {
     email: account.email,
     candidates: kept.map((entry) => entry.candidate),
-    truncated: Boolean(inboxList.data.nextPageToken) || Boolean(filteredList.data.nextPageToken),
+    truncated,
     read: outcomes.filter(Boolean).length,
     skippedBlocked,
     skippedFiltered,
+    stats: session.stats,
   };
 }
 
@@ -542,8 +551,14 @@ export interface TriagePoolStats {
   // reached the triage.
   skippedFiltered: number;
   skippedBlocked: number;
+  // Gmail calls that failed even after retrying. Each one is a message that
+  // fell back to sender/subject/snippet — or is missing — so anything above
+  // zero means this run saw less than it should have.
+  gmailFailures: number;
+  // How many times a mailbox hit Gmail's quota and had to wait.
+  quotaPauses: number;
   perAccount: Record<string, number>;
-  // Accounts with more mail in the window than the per-account cap.
+  // Accounts with more mail in the window than the per-stream caps.
   cappedAccounts: string[];
 }
 
@@ -568,7 +583,7 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
     ? Math.min(Math.max(Math.floor(options.windowDays), 1), MAX_REQUESTED_WINDOW_DAYS)
     : getTriageWindowDays();
   const extraQuery = options.extraQuery?.trim().slice(0, MAX_EXTRA_QUERY_LENGTH) || undefined;
-  const queries = buildTriageQueries(windowDays, extraQuery);
+  const streams = buildTriageStreams(windowDays, extraQuery);
   const accounts = await listAccountsWithTokens();
   const budget: ReadBudget = {
     deadline: Date.now() + READ_BUDGET_MS,
@@ -576,7 +591,7 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
   };
 
   const results = await Promise.allSettled(
-    accounts.map((account) => fetchAccountPool(account, queries, budget)),
+    accounts.map((account) => fetchAccountPool(account, streams, budget)),
   );
 
   const stats: TriagePoolStats = {
@@ -588,6 +603,8 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
     attachmentsRead: 0,
     skippedFiltered: 0,
     skippedBlocked: 0,
+    gmailFailures: 0,
+    quotaPauses: 0,
     perAccount: {},
     cappedAccounts: [],
   };
@@ -596,7 +613,7 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
   results.forEach((result, index) => {
     if (result.status !== "fulfilled") {
       stats.failedAccounts += 1;
-      console.error(`Failed to fetch Gmail for "${accounts[index].email}":`, result.reason);
+      console.error(`Failed to fetch Gmail for account ${index + 1}:`, describeGmailError(result.reason));
       return;
     }
     const pool = result.value;
@@ -605,6 +622,8 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
     stats.readInFull += pool.read;
     stats.skippedFiltered += pool.skippedFiltered;
     stats.skippedBlocked += pool.skippedBlocked;
+    stats.gmailFailures += pool.stats.failures;
+    stats.quotaPauses += pool.stats.quotaPauses;
     if (pool.truncated) stats.cappedAccounts.push(pool.email);
   });
   // The attachment budget is shared by every account running at once, so it
@@ -617,11 +636,6 @@ export async function getTriageCandidates(options: TriageOptions = {}): Promise<
       `Triage pool has ${candidates.length} messages; keeping the newest ${MAX_TRIAGE_CANDIDATES_TOTAL}.`,
     );
     candidates = candidates.slice(0, MAX_TRIAGE_CANDIDATES_TOTAL);
-  }
-  if (stats.cappedAccounts.length > 0) {
-    console.warn(
-      `More mail than the per-account cap in the ${windowDays}-day window for ${stats.cappedAccounts.length} account(s).`,
-    );
   }
 
   stats.candidates = candidates.length;
@@ -645,19 +659,15 @@ export async function getFlaggedMessages(): Promise<RawEmailMessage[]> {
 
   const results = await Promise.allSettled(
     accounts.map(async (account) => {
-      const gmail = createGmail(account.refreshToken);
-      const list = await withRetry(() =>
-        gmail.users.messages.list({
-          userId: "me",
-          q: query,
-          maxResults: MAX_FLAGGED_PER_ACCOUNT,
-        }),
+      const session = createSession(account.refreshToken, 20_000);
+      const list = await callGmail(session, () =>
+        session.api.users.messages.list({ userId: "me", q: query, maxResults: MAX_FLAGGED_PER_ACCOUNT }),
       );
       const ids = (list.data.messages ?? [])
         .map((message) => message.id)
         .filter((id): id is string => !!id);
       const metadata = await mapWithConcurrency(ids, METADATA_CONCURRENCY, (id) =>
-        getMetadata(gmail, id),
+        getMetadata(session, id),
       );
       return metadata
         .filter((message): message is gmail_v1.Schema$Message => message !== null)
@@ -668,7 +678,7 @@ export async function getFlaggedMessages(): Promise<RawEmailMessage[]> {
   const messages: RawEmailMessage[] = [];
   results.forEach((result, index) => {
     if (result.status !== "fulfilled") {
-      console.error(`Failed to fetch Gmail for "${accounts[index].email}":`, result.reason);
+      console.error(`Failed to fetch flagged Gmail for account ${index + 1}:`, describeGmailError(result.reason));
       return;
     }
     messages.push(...result.value);
@@ -699,11 +709,11 @@ export async function getMessageSummaries(ids: string[]): Promise<Map<string, Ra
     accounts
       .filter((account) => byAccount.has(account.email))
       .map(async (account) => {
-        const gmail = createGmail(account.refreshToken);
+        const session = createSession(account.refreshToken, 30_000);
         const messages = await mapWithConcurrency(
           byAccount.get(account.email) ?? [],
           METADATA_CONCURRENCY,
-          (gmailId) => getMetadata(gmail, gmailId),
+          (gmailId) => getMetadata(session, gmailId),
         );
         for (const message of messages) {
           if (!message?.id) continue;

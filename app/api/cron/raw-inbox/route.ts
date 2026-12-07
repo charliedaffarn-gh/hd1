@@ -47,7 +47,8 @@ export async function GET(request: NextRequest) {
       `Raw inbox served: ${stats.candidates} message(s) from ${stats.accounts - stats.failedAccounts}/${stats.accounts} account(s), ` +
         `${stats.readInFull} read in full, ${stats.attachmentsRead} attachment(s) read, ` +
         `${stats.skippedFiltered} filtered promotion(s) skipped, ` +
-        `${stats.cappedAccounts.length} account(s) over the per-account cap, ${stats.windowDays}-day window` +
+        `${stats.gmailFailures} Gmail failure(s), ${stats.quotaPauses} quota pause(s), ` +
+        `${stats.cappedAccounts.length} account(s) over the per-stream caps, ${stats.windowDays}-day window` +
         `${extraQuery ? ", with an extra query" : ""}`,
     );
     return NextResponse.json({

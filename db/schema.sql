@@ -44,3 +44,22 @@ create table if not exists day_trip_ideas (
   items jsonb not null,
   constraint day_trip_ideas_singleton check (id = 1)
 );
+
+-- Dates the email triage lifted out of surfaced messages (a school's
+-- non-uniform day, a payment deadline, an eBay "dispatch by") and shows on the
+-- Calendar panel in their own colour. Keyed per message so triaging the same
+-- email again updates the entry instead of duplicating it. Deadlines of
+-- dismissed messages are hidden when read, not deleted here.
+create table if not exists email_dates (
+  message_id text not null,
+  event_date date not null,
+  kind text not null check (kind in ('deadline', 'event')),
+  event_time text,
+  label text not null,
+  source_from text not null default '',
+  source_subject text not null default '',
+  updated_at timestamptz not null default now(),
+  primary key (message_id, event_date, kind)
+);
+
+create index if not exists email_dates_event_date_idx on email_dates (event_date);

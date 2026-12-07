@@ -21,12 +21,15 @@ async function getAuthorizedClient() {
   return client;
 }
 
+// How many days the panel shows, starting today.
+export const CALENDAR_WINDOW_DAYS = 7;
+
 // Today through +7 days.
 function getDisplayWindow(): { start: Date; end: Date } {
   const start = new Date();
   start.setHours(0, 0, 0, 0);
   const end = new Date(start);
-  end.setDate(end.getDate() + 7);
+  end.setDate(end.getDate() + CALENDAR_WINDOW_DAYS);
   return { start, end };
 }
 

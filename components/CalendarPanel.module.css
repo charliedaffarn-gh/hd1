@@ -41,3 +41,49 @@
 .eventTitle {
   font-weight: 500;
 }
+
+/* Dates that came from an email rather than Google Calendar: a stripe and
+   tint in the Email panel's colour, so they stand out as "from your inbox". */
+.emailEvent {
+  margin: 0.25rem 0;
+  padding: 0.5rem 0.6rem;
+  background: var(--panel-email-tint);
+  border-left: 3px solid var(--panel-email);
+  border-bottom: none;
+  border-radius: 0 6px 6px 0;
+}
+
+.emailEventTime {
+  color: var(--panel-email-text);
+  font-weight: 600;
+}
+
+.eventBody {
+  min-width: 0;
+}
+
+.emailMeta {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.15rem;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+.emailIcon {
+  flex-shrink: 0;
+  width: 0.85rem;
+  height: 0.85rem;
+  color: var(--panel-email-text);
+}
+
+.visuallyHidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

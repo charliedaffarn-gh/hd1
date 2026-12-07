@@ -1,7 +1,8 @@
 import { getDb } from "@/lib/db";
-import { getInboxSummary } from "@/lib/google/gmail";
+import { saveEmailDates } from "@/lib/email-dates";
+import { getTriageCandidates } from "@/lib/google/gmail";
 import { triageEmails } from "@/lib/claude";
-import type { EmailMessage } from "@/types";
+import type { EmailMessage, RawEmailMessage, TriageDate } from "@/types";
 
 export interface EmailDigest {
   computedAt: string;
@@ -40,16 +41,64 @@ export async function storeDigest(items: EmailMessage[]): Promise<EmailDigest> {
   return { computedAt, items };
 }
 
-export async function computeAndStoreDigest(): Promise<EmailDigest> {
-  const messages = await getInboxSummary();
-  const triaged = await triageEmails(messages);
+// Only the plain message fields belong in the stored digest. The triage reads
+// bodies and attachment text too, but none of that is ever persisted.
+export function toRawMessage(message: RawEmailMessage): RawEmailMessage {
+  return {
+    id: message.id,
+    from: message.from,
+    subject: message.subject,
+    snippet: message.snippet,
+    receivedAt: message.receivedAt,
+    sourceEmail: message.sourceEmail,
+  };
+}
 
-  const byId = new Map(messages.map((message) => [message.id, message]));
-  const items: EmailMessage[] = [];
-  for (const { id, reason } of triaged) {
-    const message = byId.get(id);
-    if (message) items.push({ ...message, reason });
+export interface TriagedMessage {
+  message: RawEmailMessage;
+  reason: string;
+  dates: TriageDate[];
+}
+
+// Stores a finished triage from either path: the digest the Email panel
+// reads, plus the dates the Calendar panel reads. The dates are best-effort —
+// if saving them fails the digest is still stored, since that's the part the
+// family looks at first.
+export async function storeTriageResult(
+  triaged: TriagedMessage[],
+): Promise<{ digest: EmailDigest; datesSaved: number }> {
+  const digest = await storeDigest(
+    triaged.map(({ message, reason }) => ({ ...toRawMessage(message), reason })),
+  );
+
+  let datesSaved = 0;
+  try {
+    datesSaved = await saveEmailDates(
+      triaged.map(({ message, dates }) => ({
+        messageId: message.id,
+        from: message.from,
+        subject: message.subject,
+        dates,
+      })),
+    );
+  } catch (err) {
+    console.error("Failed to save dates from email:", err);
   }
 
-  return storeDigest(items);
+  return { digest, datesSaved };
+}
+
+export async function computeAndStoreDigest(): Promise<EmailDigest> {
+  const { candidates } = await getTriageCandidates();
+  const triaged = await triageEmails(candidates);
+
+  const byId = new Map(candidates.map((candidate) => [candidate.id, candidate]));
+  const items: TriagedMessage[] = [];
+  for (const { id, reason, dates } of triaged) {
+    const message = byId.get(id);
+    if (message) items.push({ message, reason, dates });
+  }
+
+  const { digest } = await storeTriageResult(items);
+  return digest;
 }

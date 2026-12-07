@@ -1,0 +1,17 @@
+{
+  "senderDomains": [
+    "sch.uk",
+    "nhs.uk",
+    "nhs.net",
+    "gov.uk",
+    "parentpay.com",
+    "parentmail.co.uk",
+    "classdojo.com",
+    "schoolcomms.com",
+    "arbor-education.com"
+  ],
+  "labels": [
+    "HGS",
+    "NeedsAttention"
+  ]
+}

@@ -1,7 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { z } from "zod";
-import type { RawEmailMessage } from "@/types";
+import { londonToday } from "@/lib/london-date";
+import { buildTriageInstructions } from "@/lib/triage-criteria";
+import { normaliseTriageDates } from "@/lib/triage-dates";
+import type { TriageCandidate, TriageDate } from "@/types";
 
 let cachedClient: Anthropic | undefined;
 
@@ -19,51 +22,57 @@ function getClient(): Anthropic {
   return cachedClient;
 }
 
+// Structured output wants every field present, so "no time" is an explicit
+// null rather than a missing key. Dates are re-validated on the way out
+// (normaliseTriageDates) — the schema only guarantees their shape.
 const TriageResultSchema = z.object({
   items: z.array(
     z.object({
       id: z.string(),
       reason: z.string(),
+      dates: z.array(
+        z.object({
+          date: z.string(),
+          time: z.string().nullable(),
+          kind: z.enum(["deadline", "event"]),
+          label: z.string(),
+        }),
+      ),
     }),
   ),
 });
 
-const SYSTEM_PROMPT = `You are triaging recent inbox email for a family's kitchen dashboard. You will receive a JSON array of messages (read or unread), each with an id, sender, subject, and a short snippet.
-
-Return only the messages that genuinely need the family's attention soon: school notices and reminders, deliveries arriving today or very soon, appointment or event reminders, bills or payments due, RSVPs, and personal messages from real people they know.
-
-Exclude marketing, sales, newsletters, and other automated promotional email, even from a retailer or service the family actually uses. Also exclude Ocado emails that just confirm an order change went through (delivery reminders and order-edit cut-off warnings are still worth keeping), and Google Calendar's own notification/reminder emails — the family already sees their calendar directly on this dashboard, so those are redundant. When in doubt, leave it out — an empty list is a completely fine result if nothing needs attention.
-
-For each message you keep, write a short, factual one-sentence reason it matters.`;
-
 export interface TriageItem {
   id: string;
   reason: string;
+  dates: TriageDate[];
 }
 
-export async function triageEmails(messages: RawEmailMessage[]): Promise<TriageItem[]> {
+// The criteria themselves live in lib/triage-criteria.ts, shared with the
+// Routine-based triage path so the two can't drift apart.
+export async function triageEmails(messages: TriageCandidate[]): Promise<TriageItem[]> {
   if (messages.length === 0) return [];
 
+  const today = londonToday();
   const client = getClient();
   const response = await client.messages.parse({
     model: "claude-haiku-4-5",
-    max_tokens: 2048,
-    system: SYSTEM_PROMPT,
+    max_tokens: 6144,
+    system: `${buildTriageInstructions(today)}
+
+Return every kept message as an item with its id (copied exactly), its reason and its dates. Return an empty list only if nothing qualifies.`,
     messages: [
       {
         role: "user",
-        content: JSON.stringify(
-          messages.map((message) => ({
-            id: message.id,
-            from: message.from,
-            subject: message.subject,
-            snippet: message.snippet,
-          })),
-        ),
+        content: `Candidate messages (JSON):\n${JSON.stringify(messages)}`,
       },
     ],
     output_config: { format: zodOutputFormat(TriageResultSchema) },
   });
 
-  return response.parsed_output?.items ?? [];
+  return (response.parsed_output?.items ?? []).map((item) => ({
+    id: item.id,
+    reason: item.reason,
+    dates: normaliseTriageDates(item.dates, today),
+  }));
 }

@@ -5,6 +5,25 @@ export interface CalendarEvent {
   end: string; // ISO 8601
   allDay?: boolean;
   calendarName?: string;
+  // Set only on entries that came from a surfaced email rather than from
+  // Google Calendar — the panel draws these in their own colour.
+  source?: "email";
+  kind?: TriageDateKind;
+  emailFrom?: string;
+  emailSubject?: string;
+}
+
+// "deadline": something the family has to DO by then (pay, reply, submit a
+// form, post an item). "event": something that HAPPENS then (non-uniform day,
+// trip, concert, appointment, early finish).
+export type TriageDateKind = "deadline" | "event";
+
+// A date the email triage lifted out of a message, for the calendar.
+export interface TriageDate {
+  date: string; // YYYY-MM-DD, Europe/London
+  time?: string; // HH:MM (24h, London) — only when the email states one
+  kind: TriageDateKind;
+  label: string;
 }
 
 export interface RawEmailMessage {
@@ -19,6 +38,32 @@ export interface RawEmailMessage {
 // A raw message that Claude's nightly triage flagged as needing attention.
 export interface EmailMessage extends RawEmailMessage {
   reason: string;
+}
+
+// One attachment as the triage sees it. `text` / `keyLines` are only present
+// for PDF and Word documents whose text could be read.
+export interface TriageAttachment {
+  name: string;
+  type: "pdf" | "docx" | "image" | "other";
+  text?: string;
+  keyLines?: string[];
+}
+
+// What the triage is actually given to judge: the plain message plus
+// whatever could be pulled out of its body and attachments. Everything past
+// RawEmailMessage is optional context — it is never stored in the digest.
+export interface TriageCandidate extends RawEmailMessage {
+  // Gmail category ("Updates"), flags ("starred", "important", "unread",
+  // "not in inbox") and the family's own labels, e.g. "HGS".
+  labels: string[];
+  // Mailing-list / promotional mail (Gmail's Promotions, Social or Forums
+  // tab, or a List-Unsubscribe header).
+  bulk: boolean;
+  // The start of the body, or all of it when short.
+  text?: string;
+  // Sentences from the body that mention dates, deadlines or payments.
+  keyLines?: string[];
+  attachments?: TriageAttachment[];
 }
 
 export interface Task {

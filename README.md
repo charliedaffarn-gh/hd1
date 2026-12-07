@@ -11,8 +11,11 @@ attention, and a shared family to-do list, built for a wall-mounted tablet.
 - [x] Google Cloud project + OAuth connection (Calendar, Gmail, Tasks)
 - [x] Real calendar data
 - [x] Real email data (collated across multiple connected inboxes)
-- [x] Nightly Claude-based email triage (replaces Gmail's native "Important"
-      label with an LLM-curated "needs attention" list + one-line reason)
+- [x] Claude-based email triage (replaces Gmail's native "Important"
+      label with an LLM-curated "needs attention" list + one-line reason) that
+      reads message bodies and PDF/Word attachments, not just the subject
+- [x] Dates found in surfaced emails (deadlines, school events) are added to
+      the Calendar panel in their own colour
 - [x] Real to-do list (Google Tasks-backed, dedicated "Family" list)
 - [x] Local "What's On in Hitchin" weekend events, shown via a header
       popup (monthly import, no API key)
@@ -84,15 +87,40 @@ everything else (soonest/most overdue first), and anything due today or
 overdue is highlighted. There's no way to set a due date from the tablet
 itself — add one from the Tasks app instead.
 
-Recent inbox mail across every connected account — read or unread, within
-the last `GMAIL_TRIAGE_MAX_AGE_DAYS` (default 30) — is triaged once a
-night and cached in Postgres; the Email panel just reads that cached
-digest on every poll. Genuinely time-sensitive items (school notices,
-deliveries, bills, RSVPs) each get a short reason, marketing and
-newsletters are filtered out entirely, and unread status plays no part in
-the judgment — a read-but-unactioned notice is exactly what this should
-still catch. Archiving a message in Gmail is what keeps it out of future
-runs. There are two independent ways this digest gets computed, and either
+Recent mail across every connected account is triaged by Claude and cached
+in Postgres; the Email panel just reads that cached digest on every poll.
+Anything that needs attention (school notices, deadlines, appointments,
+deliveries, bills, RSVPs, money and safety alerts) gets a short reason;
+marketing, newsletters, receipts and calendar notifications are filtered
+out, and unread status plays no part in the judgment — a read-but-unactioned
+notice is exactly what this should still catch.
+
+**What the triage looks at.** The pool is *everything that arrived in the
+last `GMAIL_TRIAGE_WINDOW_DAYS`* (default 3, max 14) that is in the inbox,
+plus anything **unread that skipped the inbox** (so mail a Gmail filter
+archives — an eBay seller notice, say — isn't invisible). It is not "the
+newest N": one family inbox receives ~50 messages a day, so a fixed cap
+used to push a mid-morning school email out of reach before the next run.
+Mail that has been read *and* archived is treated as handled.
+
+It doesn't judge from the subject and Gmail's 200-character snippet alone,
+because the deadline is rarely there. For anything not filed under Gmail's
+Promotions / Social / Forums tabs — and always for the senders in
+[`config/email-priority.json`](config/email-priority.json) (schools, the
+NHS, ParentPay and so on) — the server also reads the message body, picks
+out the sentences that mention dates, deadlines or payments, and reads the
+text of **PDF and Word attachments**. So "Please see attached letter…" no
+longer hides "payments made by 9am Tuesday 1st December at the latest".
+Scanned (image-only) PDFs have no text layer and are listed by name only.
+The body and attachment text is only ever passed to the triage — it is not
+stored; the digest keeps the sender, subject and snippet as before.
+
+**What counts as important** is written down once, in
+[`lib/triage-criteria.ts`](lib/triage-criteria.ts), and shared by both ways
+of running the triage below — edit it there (a normal deploy; the Routine
+picks it up on its next run, since the feed returns it as `instructions`).
+
+There are two independent ways this digest gets computed, and either
 (or both) can be running at once — whichever last wrote the `email_digest`
 row is what the panel shows:
 
@@ -100,13 +128,28 @@ row is what the panel shows:
    `CRON_SECRET`-protected): the original path, fires nightly, calls Claude
    Haiku directly via `ANTHROPIC_API_KEY`. Small ongoing API cost.
 2. **A Claude Code Routine, no API key needed**: a scheduled Routine reads
-   `GET /api/cron/raw-inbox` (same inbox fan-out as above, just exposed
-   read-only), does the same triage judgment itself as part of an agent
-   turn instead of a metered API call, then writes the result via
-   `POST /api/cron/email-digest`. Both new routes share one
+   `GET /api/cron/raw-inbox` (the same candidates, plus today's date and the
+   criteria as `instructions`, exposed read-only), does the same triage
+   judgment itself as part of an agent turn instead of a metered API call,
+   then writes the result via `POST /api/cron/email-digest`. It only has to
+   send `{ id, reason, dates }` for each message it keeps — sender, subject
+   and the rest are looked up from Gmail by id. Both routes share one
    `DIGEST_IMPORT_SECRET` bearer secret. Costs nothing beyond your existing
    Claude usage; the tradeoff is it depends on that Routine continuing to
    fire reliably, rather than Vercel's fully self-contained cron.
+
+**Dates from email → Calendar.** Alongside each kept message the triage
+returns the concrete dates in it ("non-uniform day on the 21st", "payment
+due by 10th", "Dispatch by: 04 Dec"). They are saved in the `email_dates`
+table and shown in the **Calendar panel in the Email panel's terracotta
+colour**, with a small envelope and the sender's name, as either a
+*deadline* ("Due" / "By 9:00 AM") or an *event*. Like everything else on
+that panel they appear for the next 7 days, and they stay put whatever the
+next triage run decides — they don't depend on the email being surfaced
+again. Ticking an email off in the Email panel also removes its
+*deadlines* from the calendar (it's dealt with), but not its *events* (the
+non-uniform day is still happening). Dates are never invented: the triage is
+told to leave a date out rather than guess the day or month.
 
 Alongside the nightly triage, any message manually labeled
 **`NeedsAttention`** (name configurable via `GMAIL_ATTENTION_LABEL`) in any

@@ -33,6 +33,11 @@
   --panel-calendar-tint: #eef2f3;
   --panel-tasks-tint: #edf3ed;
   --panel-email-tint: #f9f0e8;
+  /* Text in the email colour. --panel-email itself is only ~4.1:1 on its
+     own tint, which is fine for a header bar or an accent stripe but too
+     faint for small type; this deeper shade holds ~5.5:1. Used for dates
+     that came from an email, shown on the Calendar panel. */
+  --panel-email-text: #9a4a1e;
 }
 
 * {

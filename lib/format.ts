@@ -54,9 +54,20 @@ export function formatEventTime(event: {
   start: string;
   end: string;
   allDay?: boolean;
+  source?: "email";
+  kind?: "deadline" | "event";
 }): string {
-  if (event.allDay) return "All day";
   const opts: Intl.DateTimeFormatOptions = { hour: "numeric", minute: "2-digit" };
+
+  // A date lifted out of an email only knows when it starts (a deadline is a
+  // moment, not a span), so never show it as a "9:00 AM – 9:00 AM" range.
+  if (event.source === "email") {
+    if (event.allDay) return event.kind === "deadline" ? "Due" : "All day";
+    const at = new Date(event.start).toLocaleTimeString(undefined, opts);
+    return event.kind === "deadline" ? `By ${at}` : at;
+  }
+
+  if (event.allDay) return "All day";
   const start = new Date(event.start).toLocaleTimeString(undefined, opts);
   const end = new Date(event.end).toLocaleTimeString(undefined, opts);
   return `${start} – ${end}`;

@@ -49,7 +49,9 @@ create table if not exists day_trip_ideas (
 -- non-uniform day, a payment deadline, an eBay "dispatch by") and shows on the
 -- Calendar panel in their own colour. Keyed per message so triaging the same
 -- email again updates the entry instead of duplicating it. Deadlines of
--- dismissed messages are hidden when read, not deleted here.
+-- dismissed messages are hidden when read, not deleted here. hidden_at is set
+-- when an entry is ticked away on the Calendar panel (null means showing).
+-- It lives on the row so re-triaging the same email never brings it back.
 create table if not exists email_dates (
   message_id text not null,
   event_date date not null,
@@ -59,7 +61,11 @@ create table if not exists email_dates (
   source_from text not null default '',
   source_subject text not null default '',
   updated_at timestamptz not null default now(),
+  hidden_at timestamptz,
   primary key (message_id, event_date, kind)
 );
+
+-- For databases created before hidden_at existed. A no-op otherwise.
+alter table email_dates add column if not exists hidden_at timestamptz;
 
 create index if not exists email_dates_event_date_idx on email_dates (event_date);

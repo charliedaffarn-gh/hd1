@@ -15,7 +15,9 @@ const DATES_AHEAD_DAYS = 60;
 // other /api/cron routes, which proxy.ts leaves outside the passcode gate.
 //
 // Unlike the Calendar panel it looks 60 days ahead, not 7, and — like the
-// panel — leaves out the deadlines of emails that have been dismissed.
+// panel — leaves out the deadlines of emails that have been dismissed. Entries
+// someone has hidden with the Calendar panel's tick box are listed apart, as
+// `hiddenDates`, rather than mixed in with `dates`.
 export async function GET(request: NextRequest) {
   const secret = process.env.DIGEST_IMPORT_SECRET;
   if (!secret || request.headers.get("authorization") !== `Bearer ${secret}`) {
@@ -39,7 +41,8 @@ export async function GET(request: NextRequest) {
         reason,
         receivedAt,
       })),
-      dates,
+      dates: dates.shown,
+      hiddenDates: dates.hidden,
     });
   } catch (err) {
     console.error("Failed to read digest state:", err);

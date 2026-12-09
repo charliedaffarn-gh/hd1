@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { getUpcomingEvents, CALENDAR_WINDOW_DAYS } from "@/lib/google/calendar";
-import { getUpcomingEmailDates, type StoredEmailDate } from "@/lib/email-dates";
+import {
+  getUpcomingEmailDates,
+  type EmailDatesInWindow,
+  type StoredEmailDate,
+} from "@/lib/email-dates";
+import { emailEntryId } from "@/lib/email-entry";
 import { addDaysIso, londonToday, londonWallClockToIso } from "@/lib/london-date";
 import type { CalendarEvent } from "@/types";
 
@@ -14,7 +19,8 @@ function toCalendarEvent(entry: StoredEmailDate): CalendarEvent {
   // with date-only start/end, the same shape Google uses for all-day events.
   const at = entry.time ? londonWallClockToIso(entry.date, entry.time) : null;
   return {
-    id: `email:${entry.messageId}:${entry.date}:${entry.kind}`,
+    // Doubles as the handle the panel sends back to hide or restore the entry.
+    id: emailEntryId(entry),
     title: entry.label,
     start: at ?? entry.date,
     end: at ?? addDaysIso(entry.date, 1),
@@ -35,14 +41,16 @@ export async function GET() {
       // Google Calendar events must still show.
       getUpcomingEmailDates(today, addDaysIso(today, CALENDAR_WINDOW_DAYS)).catch((err) => {
         console.error("Failed to load dates from email:", err);
-        return [] as StoredEmailDate[];
+        return { shown: [], hidden: [] } satisfies EmailDatesInWindow;
       }),
     ]);
 
-    const merged = [...events, ...emailDates.map(toCalendarEvent)].sort((a, b) =>
+    const merged = [...events, ...emailDates.shown.map(toCalendarEvent)].sort((a, b) =>
       a.start.localeCompare(b.start),
     );
-    return NextResponse.json({ events: merged });
+    // Entries ticked away with the panel's tick box, so it can offer to bring
+    // them back.
+    return NextResponse.json({ events: merged, hidden: emailDates.hidden.map(toCalendarEvent) });
   } catch (err) {
     console.error("Failed to fetch calendar events:", err);
     return NextResponse.json({ error: "Failed to fetch calendar events" }, { status: 502 });

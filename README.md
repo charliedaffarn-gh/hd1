@@ -15,7 +15,7 @@ attention, and a shared family to-do list, built for a wall-mounted tablet.
       label with an LLM-curated "needs attention" list + one-line reason) that
       reads message bodies and PDF/Word attachments, not just the subject
 - [x] Dates found in surfaced emails (deadlines, school events) are added to
-      the Calendar panel in their own colour
+      the Calendar panel in their own colour, each with a tick box to hide it
 - [x] Real to-do list (Google Tasks-backed, dedicated "Family" list)
 - [x] Local "What's On in Hitchin" weekend events, shown via a header
       popup (monthly import, no API key)
@@ -177,6 +177,19 @@ again. Ticking an email off in the Email panel also removes its
 *deadlines* from the calendar (it's dealt with), but not its *events* (the
 non-uniform day is still happening). Dates are never invented: the triage is
 told to leave a date out rather than guess the day or month.
+
+Each of these entries has a **tick box** at its right edge to hide just that
+date from the calendar — handy for one the triage shouldn't have picked up. It
+disappears at once and stays hidden: the flag is stored on the `email_dates`
+row (`hidden_at`), so the same email being triaged again, even with different
+wording, doesn't bring it back, and identical copies from other mailboxes go
+with it. Nothing is deleted, so a **Hidden email dates (n)** line appears at
+the foot of the panel, and unticking an entry in that list puts it back. It
+only affects the calendar: the email itself stays in the Email panel until it's
+dismissed there, and nothing in Gmail or Google Calendar is touched. (A brand
+new email about the same thing counts as a new entry.) Behind the tick box is
+`PATCH /api/calendar/email-dates` with `{ "id": <the entry's id>, "hidden":
+true | false }`, behind the dashboard passcode like the other panel routes.
 
 Alongside the nightly triage, any message manually labeled
 **`NeedsAttention`** (name configurable via `GMAIL_ATTENTION_LABEL`) in any

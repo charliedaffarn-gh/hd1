@@ -1,4 +1,5 @@
 import { getDb } from "@/lib/db";
+import { entryKey, type EmailEntryRef } from "@/lib/email-entry";
 import type { TriageDate, TriageDateKind } from "@/types";
 
 // Dates the email triage lifted out of surfaced messages, persisted so the
@@ -23,7 +24,9 @@ export interface StoredEmailDate {
 }
 
 // Inserts or updates dates (never deletes: a later run that overlooks a date
-// must not make a deadline vanish). Returns how many rows were written.
+// must not make a deadline vanish). The update leaves `hidden_at` alone, so an
+// entry hidden from the calendar stays hidden when the same email is triaged
+// again. Returns how many rows were written.
 export async function saveEmailDates(entries: EmailDatesInput[]): Promise<number> {
   // One row per (message, date, kind) — the table's primary key. Duplicates
   // within a single statement would be an error, so collapse them first.
@@ -64,16 +67,51 @@ export async function saveEmailDates(entries: EmailDatesInput[]): Promise<number
   return rows.size;
 }
 
+type StoredRow = Omit<StoredEmailDate, "time"> & { time: string | null; hidden: boolean };
+
+// The same notice often reaches more than one mailbox (or arrives as several
+// reminders), each triaged on its own — list it once. Keeps the first of each.
+function collapseCopies(rows: StoredRow[]): StoredEmailDate[] {
+  const seen = new Set<string>();
+  const result: StoredEmailDate[] = [];
+  for (const row of rows) {
+    const key = entryKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      messageId: row.messageId,
+      date: row.date,
+      time: row.time ?? undefined,
+      kind: row.kind,
+      label: row.label,
+      from: row.from,
+      subject: row.subject,
+    });
+  }
+  return result;
+}
+
+export interface EmailDatesInWindow {
+  // What the Calendar panel shows.
+  shown: StoredEmailDate[];
+  // Entries ticked away with the panel's tick box. Kept, not deleted, so they
+  // can be restored.
+  hidden: StoredEmailDate[];
+}
+
 // Dates in [fromDate, toDate) — both "YYYY-MM-DD" London days.
 //
 // Dismissing an email in the Email panel means "dealt with", so its
 // *deadlines* drop off the calendar too (you've paid, it's no longer
 // outstanding). Its *events* stay: a non-uniform day still happens whether
 // or not anyone has ticked off the email.
+//
+// Separately, any single entry can be hidden with its own tick box. Those come
+// back in `hidden` rather than disappearing, so a mis-tick can be undone.
 export async function getUpcomingEmailDates(
   fromDate: string,
   toDate: string,
-): Promise<StoredEmailDate[]> {
+): Promise<EmailDatesInWindow> {
   const sql = getDb();
   const rows = (await sql`
     select e.message_id as "messageId",
@@ -82,7 +120,8 @@ export async function getUpcomingEmailDates(
            e.kind,
            e.label,
            e.source_from as "from",
-           e.source_subject as "subject"
+           e.source_subject as "subject",
+           (e.hidden_at is not null) as "hidden"
     from email_dates e
     where e.event_date >= ${fromDate}::date
       and e.event_date < ${toDate}::date
@@ -91,17 +130,46 @@ export async function getUpcomingEmailDates(
         and exists (select 1 from dismissed_emails d where d.message_id = e.message_id)
       )
     order by e.event_date, e.event_time nulls first, e.label
-  `) as (Omit<StoredEmailDate, "time"> & { time: string | null })[];
+  `) as StoredRow[];
 
-  // The same notice often reaches more than one mailbox (or arrives as
-  // several reminders), each triaged on its own — show it once.
-  const seen = new Set<string>();
-  const result: StoredEmailDate[] = [];
-  for (const row of rows) {
-    const key = [row.date, row.kind, row.time ?? "", row.label.toLowerCase().replace(/\W+/g, " ").trim()].join("|");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({ ...row, time: row.time ?? undefined });
-  }
-  return result;
+  const shown = collapseCopies(rows.filter((row) => !row.hidden));
+
+  // A copy that arrived after the entry was hidden still shows, so the entry
+  // does too — don't also list it as hidden.
+  const shownKeys = new Set(shown.map((entry) => entryKey(entry)));
+  const hidden = collapseCopies(
+    rows.filter((row) => row.hidden && !shownKeys.has(entryKey(row))),
+  );
+
+  return { shown, hidden };
+}
+
+// Hides (or restores) one calendar entry — and every stored copy of it, since
+// the calendar shows those as a single line. The flag lives on the row, so a
+// later triage run that updates the row in place never brings it back.
+// Returns how many rows it applied to: 0 means there is no such entry.
+export async function setEmailDateHidden(ref: EmailEntryRef, hidden: boolean): Promise<number> {
+  const sql = getDb();
+  const sameDay = (await sql`
+    select message_id as "messageId", event_time as "time", label
+    from email_dates
+    where event_date = ${ref.date}::date and kind = ${ref.kind}
+  `) as { messageId: string; time: string | null; label: string }[];
+
+  const target = sameDay.find((row) => row.messageId === ref.messageId);
+  if (!target) return 0;
+
+  const key = entryKey({ date: ref.date, kind: ref.kind, time: target.time, label: target.label });
+  const copies = sameDay
+    .filter((row) => entryKey({ date: ref.date, kind: ref.kind, time: row.time, label: row.label }) === key)
+    .map((row) => row.messageId);
+
+  await sql`
+    update email_dates
+       set hidden_at = case when ${hidden}::boolean then coalesce(hidden_at, now()) else null end
+     where event_date = ${ref.date}::date
+       and kind = ${ref.kind}
+       and message_id in (select jsonb_array_elements_text(${JSON.stringify(copies)}::jsonb))
+  `;
+  return copies.length;
 }
